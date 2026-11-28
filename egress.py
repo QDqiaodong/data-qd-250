@@ -5,6 +5,11 @@
 尾部不会提前产生任何调度副作用。:meth:`Egress.reserve` 等一组接口允许
 生产者提前预留本流下一条报文的字节容量。
 
+:class:`TimedEgress` 在同一出口上增加两类独立 FIFO：普通流沿用按字节
+DRR，控制流在 :meth:`TimedEgress.enqueue_due` 接收时即通过 Lawler
+反向调度验证整组截止时间承诺；普通帧只有在不破坏任何控制承诺时才会
+被调度。
+
 调度器是单所有者、不可重入的：回调期间不得再次调用同一出口的入队、
 预留或发送接口。确认仅表示本地出口接收了这些数据报，不代表远端收到。
 """
@@ -15,6 +20,14 @@ from dataclasses import dataclass, field
 
 class QueueFull(Exception):
     pass
+
+
+class DeadlineInfeasible(Exception):
+    """接收阶段即可判定：整组控制承诺不存在满足 FIFO 与截止时间的发送顺序。"""
+
+
+class DeadlineOverrun(Exception):
+    """出口空闲时已接收的控制承诺整体已不可行，调用方需要显式撤下部分承诺。"""
 
 
 class _Ticket:
@@ -281,3 +294,358 @@ class Egress:
                 if picks_left == 0:
                     break
         self._pending_log = None
+
+
+# -----------------------------------------------------------------------
+# 带截止时间承诺的共享出口
+# -----------------------------------------------------------------------
+_MAX_TIMED_FLOWS = 4096
+_MAX_DUE_FRAMES = 256
+
+
+def _is_tick(value):
+    """时刻与截止时间只接受非负 int，bool 被显式排除。"""
+    return type(value) is int and value >= 0
+
+
+@dataclass
+class _DueFrame:
+    payload: bytes
+    deadline: int
+    size: int
+
+
+class TimedEgress(Egress):
+    """同一本地出口上的普通 DRR 流与带截止时间的控制流。
+
+    普通队列与控制队列共享流名配置但各自维护独立的流内 FIFO，不保证
+    跨类顺序。出口一次只占用一条报文，每字节占用一个 tick；控制承诺在
+    接收时即被整组验证（Lawler 反向调度），不可行的提交不会改变任何
+    状态。
+    """
+
+    def __init__(self, quanta, *, flow_limit=65507, frame_limit=65507):
+        super().__init__(quanta, flow_limit=flow_limit, frame_limit=frame_limit)
+        if len(self._flows) > _MAX_TIMED_FLOWS:
+            raise ValueError("TimedEgress supports at most 4096 configured flows")
+        # 控制流 FIFO：流名 -> deque[_DueFrame]，仅在该流有积压时入表。
+        self._due = {}
+        self._due_total = 0
+        self._busy_until = 0
+        self._last_now = 0
+        self._in_callback = False
+        self._gated_log = None
+        self._visit_owner = None  # 节流 DRR 中未结束访问的属主流（可能不在队首）
+
+    # ------------------------------------------------------------------
+    # 入队
+    # ------------------------------------------------------------------
+    def enqueue(self, flow, payload):
+        if self._in_callback:
+            raise RuntimeError("TimedEgress is not reentrant")
+        super().enqueue(flow, payload)
+
+    def reserve(self, flow, size):
+        if self._in_callback:
+            raise RuntimeError("TimedEgress is not reentrant")
+        return super().reserve(flow, size)
+
+    def enqueue_reserved(self, ticket, payload):
+        if self._in_callback:
+            raise RuntimeError("TimedEgress is not reentrant")
+        super().enqueue_reserved(ticket, payload)
+
+    def cancel_reservation(self, ticket):
+        if self._in_callback:
+            raise RuntimeError("TimedEgress is not reentrant")
+        super().cancel_reservation(ticket)
+
+    def send_next(self, send):
+        if self._in_callback:
+            raise RuntimeError("TimedEgress is not reentrant")
+        return super().send_next(send)
+
+    def send_batch(self, send_many, max_packets):
+        if self._in_callback:
+            raise RuntimeError("TimedEgress is not reentrant")
+        return super().send_batch(send_many, max_packets)
+
+    def enqueue_due(self, flow, payload, deadline, *, now):
+        if self._in_callback:
+            raise RuntimeError("TimedEgress is not reentrant")
+        if not _is_tick(now):
+            raise ValueError("now must be a non-negative integer tick")
+        # 有效时刻即已观察到：即使后续校验/承诺拒绝，now 也不可再倒退。
+        if now < self._last_now:
+            raise ValueError("observed now must not move backwards")
+        self._last_now = now
+        if flow not in self._flows:
+            raise KeyError(flow)
+        if not isinstance(payload, bytes) or not 1 <= len(payload) <= self._frame_limit:
+            raise ValueError("datagram must contain 1 to frame_limit bytes")
+        if not _is_tick(deadline):
+            raise ValueError("deadline must be a non-negative integer tick")
+        if self._due_total >= _MAX_DUE_FRAMES:
+            raise QueueFull(flow)
+        chain = self._due.get(flow)
+        candidate = deque(chain) if chain is not None else deque()
+        candidate.append(_DueFrame(payload, deadline, len(payload)))
+        chains = {name: deque(q) for name, q in self._due.items()}
+        chains[flow] = candidate
+        _, threshold = self._lawler_plan(chains)
+        if max(now, self._busy_until) > threshold:
+            raise DeadlineInfeasible(flow)
+        # 承诺可兑现才落库；candidate 是含新帧的临时副本，直接替换旧链。
+        self._due[flow] = candidate
+        self._due_total += 1
+
+    def cancel_due(self, flow):
+        if self._in_callback:
+            raise RuntimeError("TimedEgress is not reentrant")
+        if flow not in self._flows:
+            raise KeyError(flow)
+        chain = self._due.pop(flow, None)
+        if chain is None:
+            return 0
+        removed = len(chain)
+        self._due_total -= removed
+        return removed
+
+    # ------------------------------------------------------------------
+    # Lawler 反向调度：链状前序约束下最小化最大延迟 L_max。
+    #
+    # 每轮在“没有未排后继”的帧（各 FIFO 的当前队尾）中选截止时间最大者
+    # 放在当前最后位置，反向构造出的顺序对 L_max 最优。记反向构造中该帧
+    # 的（平移后）完成时刻为 c，则整组承诺的最迟允许起点
+    # threshold = -L_max = min(d - c)：真实起点 S 可行当且仅当 S <= threshold。
+    # chains 不会被修改；返回正向顺序 (flow, frame) 与 threshold。
+    # ------------------------------------------------------------------
+    @staticmethod
+    def _lawler_plan(chains):
+        tails = []  # [flow, index]，index 指向该链当前未排部分的队尾
+        total = 0
+        for flow, chain in chains.items():
+            if chain:
+                tails.append([flow, len(chain) - 1])
+                total += sum(f.size for f in chain)
+        if total == 0:
+            return [], 0
+        reversed_order = []
+        remaining = total
+        while tails:
+            best = 0
+            for i in range(1, len(tails)):
+                fi, ii = tails[i]
+                fb, ib = tails[best]
+                if chains[fi][ii].deadline > chains[fb][ib].deadline:
+                    best = i
+            flow, index = tails.pop(best)
+            frame = chains[flow][index]
+            # 放在剩余调度的最后位置，其完成时刻恰为 remaining。
+            reversed_order.append((flow, frame, remaining))
+            remaining -= frame.size
+            if index > 0:
+                # 同流前件在同一候选位置暴露，保持候选集合语义不变。
+                tails.insert(best, [flow, index - 1])
+        reversed_order.reverse()
+        threshold = min(frame.deadline - completion
+                        for _, frame, completion in reversed_order)
+        return [(flow, frame) for flow, frame, _ in reversed_order], threshold
+
+    # ------------------------------------------------------------------
+    # 事件循环驱动的逐包调度
+    # ------------------------------------------------------------------
+    def run_one(self, now, send):
+        if self._in_callback:
+            raise RuntimeError("TimedEgress is not reentrant")
+        if not _is_tick(now):
+            raise ValueError("now must be a non-negative integer tick")
+        if now < self._last_now:
+            raise ValueError("observed now must not move backwards")
+        self._last_now = now
+        if now < self._busy_until or (
+                not self._due and not self._active):
+            return None
+
+        if self._due:
+            plan, threshold = self._lawler_plan(self._due)
+            if now > threshold:
+                # 叫晚了：整组承诺已无法满足，不偷偷移除任何控制帧。
+                raise DeadlineOverrun(now)
+            chosen = self._choose_ordinary(now, threshold)
+            if chosen is not None:
+                flow, payload = chosen
+                sent = self._invoke(send, payload)
+                if type(sent) is not int or sent != len(payload):
+                    raise OSError("egress sink did not accept the whole datagram")
+                self._commit_ordinary(flow, payload)
+                finish = now + len(payload)
+                self._busy_until = finish
+                return "ordinary", flow, len(payload), finish
+            # 没有合格普通帧：取 Lawler 顺序的第一条（其 L_max 最优，
+            # 发走后其余承诺必然仍可完成）。
+            flow, frame = plan[0]
+            sent = self._invoke(send, frame.payload)
+            if type(sent) is not int or sent != frame.size:
+                raise OSError("egress sink did not accept the whole datagram")
+            chain = self._due[flow]
+            assert chain and chain[0] is frame
+            chain.popleft()
+            self._due_total -= 1
+            if not chain:
+                del self._due[flow]
+            finish = now + frame.size
+            self._busy_until = finish
+            # 控制帧不推进普通 DRR。
+            return "due", flow, frame.size, finish
+
+        # 没有控制积压：普通队首全部合格，逐包顺序必须与无节流 Egress 一致。
+        batch = self._select(1)
+        if not batch:
+            return None
+        flow, payload = batch[0]
+        sent = self._invoke(send, payload)
+        if type(sent) is not int or sent != len(payload):
+            raise OSError("egress sink did not accept the whole datagram")
+        self._replay(1)
+        finish = now + len(payload)
+        self._busy_until = finish
+        return "ordinary", flow, len(payload), finish
+
+    def _invoke(self, send, payload):
+        """回调期间禁止重入；异常原样传播，状态由调用方保持不变。"""
+        self._in_callback = True
+        try:
+            return send(payload)
+        finally:
+            self._in_callback = False
+
+    # ------------------------------------------------------------------
+    # 带控制节流的普通 DRR 选择（影子状态，成功后由 _commit_ordinary 落库）
+    # ------------------------------------------------------------------
+    def _choose_ordinary(self, now, threshold):
+        active = deque(self._active)
+        # 影子 pending：仅用于在流清空时把它移出影子活跃队列，真实离队由
+        # _commit_ordinary 完成；发送失败时这里的一切都会被丢弃。
+        shadow_pending = {name: deque(state.pending)
+                          for name, state in self._flows.items()}
+        credit = {name: state.credit for name, state in self._flows.items()}
+        visit_owner = self._visit_owner
+        self._gated_log = []
+        while active:
+            # 从活跃队列前端找第一个合格流；不合格流不被移动、不加量子。
+            chosen = None
+            for pos, name in enumerate(active):
+                head = shadow_pending[name][0]
+                if now + len(head) <= threshold:
+                    chosen = (pos, name)
+                    break
+            if chosen is None:
+                self._gated_log = None
+                return None
+            pos, name = chosen
+            state = self._flows[name]
+            head = shadow_pending[name][0]
+            # 只有它正好是上次成功普通发送后仍有积压的未结束访问，才延续
+            # 该访问而不再加量子（按属主流身份判断，与其在队列中的位置无关）。
+            if visit_owner != name:
+                credit[name] += state.quantum
+                self._gated_log.append(("add", name))
+            visit_owner = name
+            if len(head) <= credit[name]:
+                self._gated_log.append(("pick", name, len(head), pos))
+                shadow_pending[name].popleft()
+                credit[name] -= len(head)
+                if not shadow_pending[name]:
+                    del active[pos]
+                    visit_owner = None  # 流清空，未结束访问随之结束
+                return name, head
+            # 合格但余额不足：轮转该流并结束其访问，余额保留。
+            del active[pos]
+            active.append(name)
+            self._gated_log.append(("rotate", name, pos))
+            visit_owner = None
+
+            eligible = [f for f in active
+                        if now + len(shadow_pending[f][0]) <= threshold]
+            if not eligible:
+                self._gated_log = None
+                return None
+            need = {}
+            for f in eligible:
+                q = self._flows[f].quantum
+                short = len(self._flows[f].pending[0]) - credit[f]
+                need[f] = max(1, (short + q - 1) // q)
+            if min(need.values()) == 1:
+                continue  # 一轮之内必有流再访问一次即够格，逐次轮转即可。
+            # 干等期：所有合格流都还需至少两次加量子访问。合格流构成独立的
+            # m 环逐次“移到全队尾”，不合格流不参与加量子且位置不动（锚点）。
+            # 在 m 环上，合格流 f 的决定性加量子步为 (v(f)-1)*m + pos_e(f)。
+            m = len(eligible)
+            pos_e = {f: i for i, f in enumerate(eligible)}
+            winner = min(eligible,
+                         key=lambda f: (need[f] - 1) * m + pos_e[f])
+            win_slot = (need[winner] - 1) * m + pos_e[winner]
+            visits = {}
+            for f in eligible:
+                p = pos_e[f]
+                visits[f] = (win_slot - 1 - p) // m + 1 if p < win_slot else 0
+            # 决定性步之前每个合格流都被整体轮转至少一圈，因此锚点（不合格
+            # 流）全部留在前面，其后按 m 环旋转次序排列合格流，winner 在首。
+            rotated = deque(f for f in active if f not in pos_e)
+            win_pos = pos_e[winner]
+            rotated.extend(eligible[win_pos:] + eligible[:win_pos])
+            self._gated_log.append(
+                ("dry", tuple((f, visits[f]) for f in eligible), tuple(rotated)))
+            for f, times in visits.items():
+                credit[f] += times * self._flows[f].quantum
+            active = rotated
+            visit_owner = None
+        self._gated_log = None
+        return None
+
+    def _commit_ordinary(self, flow, payload):
+        """把 _choose_ordinary 的影子副作用落到真实 DRR 状态。"""
+        log = self._gated_log
+        self._gated_log = None
+        size = len(payload)
+        for event in log:
+            kind = event[0]
+            if kind == "add":
+                state = self._flows[event[1]]
+                state.credit += state.quantum
+                self._started_visit = True
+                self._visit_owner = event[1]
+            elif kind == "rotate":
+                _, name, pos = event
+                del self._active[pos]
+                self._active.append(name)
+                self._started_visit = False
+                self._visit_owner = None
+            elif kind == "dry":
+                _, visits, order = event
+                for name, times in visits:
+                    state = self._flows[name]
+                    state.credit += times * state.quantum
+                self._active = deque(order)
+                self._started_visit = False
+                self._visit_owner = None
+            else:
+                _, name, picked_size, pos = event
+                assert name == flow and picked_size == size
+                state = self._flows[name]
+                state.pending.popleft()
+                state.credit -= picked_size
+                state.queued_bytes -= picked_size
+                if not state.pending:
+                    # 选中流可能不在真实活跃队列队首（其前方有不合格流），
+                    # 必须按记录的位置删除，不能固定 popleft。
+                    del self._active[pos]
+                    state.credit = 0
+                    self._started_visit = False
+                    self._visit_owner = None
+                else:
+                    # 流仍有积压：属主流保持为它，下一轮即使前方有不合格流、
+                    # 它不在队首，也延续同一访问而不再加量子。
+                    self._visit_owner = name
+                self._refresh_ticket(state)
