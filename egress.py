@@ -10,16 +10,41 @@ DRR，控制流在 :meth:`TimedEgress.enqueue_due` 接收时即通过 Lawler
 反向调度验证整组截止时间承诺；普通帧只有在不破坏任何控制承诺时才会
 被调度。
 
+:class:`DurableEgress` 把同一套逐包 DRR 持久化到本地状态目录：成功返回
+的入队、发送与核对在返回前已落盘，进程被强制结束后重开目录即可恢复。
+发送结果不明（回调异常、非法返回或进程在回调期间退出）的尝试进入待核对
+清单，对应流被隔离，其余流继续按原 DRR 进度发送。
+
 调度器是单所有者、不可重入的：回调期间不得再次调用同一出口的入队、
 预留或发送接口。确认仅表示本地出口接收了这些数据报，不代表远端收到。
 """
 
+import json
+import os
+import struct
+import zlib
 from collections import deque
 from dataclasses import dataclass, field
 
 
 class QueueFull(Exception):
     pass
+
+
+class DeliveryUncertain(Exception):
+    """一次发送尝试的结果不明：报文可能已被本地出口接收。
+
+    属性 ``flow`` / ``attempt_id`` 标识待核对的流与尝试编号。该报文留在
+    队首且对应流被隔离；调用方查清本地出口记录后用
+    :meth:`DurableEgress.settle` 核对，不要盲目重发（可能重复）或直接
+    丢弃（可能漏发）。
+    """
+
+    def __init__(self, flow, attempt_id):
+        super().__init__(
+            f"delivery outcome of attempt {attempt_id} on flow {flow!r} is unknown")
+        self.flow = flow
+        self.attempt_id = attempt_id
 
 
 class DeadlineInfeasible(Exception):
@@ -294,6 +319,591 @@ class Egress:
                 if picks_left == 0:
                     break
         self._pending_log = None
+
+
+# -----------------------------------------------------------------------
+# 崩溃可恢复的持久化出口
+# -----------------------------------------------------------------------
+_DURABLE_MAX_FLOWS = 32
+_DURABLE_MAX_NAME_BYTES = 64
+_DURABLE_MAX_QUANTUM = 65507
+_DURABLE_MAX_FLOW_LIMIT = 32768
+_DURABLE_MAX_FRAME_LIMIT = 8192
+_DURABLE_MAX_MESSAGES = 256
+_DURABLE_MAX_ATTEMPT_ID = (1 << 63) - 1
+# 日志超过该阈值即压缩为快照；快照（<= 约 1 MiB 留存报文）+ 日志 + 压缩中
+# 临时快照始终低于 8 MiB 的目录占用上限。
+_DURABLE_JOURNAL_CAP = 4 * 1024 * 1024
+_DURABLE_META = "meta"
+_DURABLE_META_TMP = "meta.tmp"
+_DURABLE_SNAPSHOT = "snapshot"
+_DURABLE_SNAPSHOT_TMP = "snapshot.tmp"
+_RECORD_HEAD_LIMIT = 1 << 20
+_RECORD_PAYLOAD_LIMIT = 1 << 20
+
+
+def _write_all(fd, data):
+    view = memoryview(data)
+    while view:
+        view = view[os.write(fd, view):]
+
+
+def _fsync_dir(path):
+    fd = os.open(path, os.O_RDONLY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def _encode_record(record, payload=b""):
+    """二进制帧：头长/报文长 + JSON 头 + 报文 + CRC32（覆盖前面全部字节）。"""
+    head = json.dumps(record, separators=(",", ":"), sort_keys=True).encode("utf-8")
+    frame = struct.pack(">II", len(head), len(payload)) + head + payload
+    return frame + struct.pack(">I", zlib.crc32(frame) & 0xFFFFFFFF)
+
+
+def _iter_records(data):
+    """顺序解析帧序列；尾部残缺（崩溃时写到一半的记录）即停止。"""
+    pos = 0
+    total = len(data)
+    while pos + 12 <= total:
+        hlen, plen = struct.unpack_from(">II", data, pos)
+        if hlen > _RECORD_HEAD_LIMIT or plen > _RECORD_PAYLOAD_LIMIT:
+            break
+        end = pos + 12 + hlen + plen
+        if end > total:
+            break
+        crc, = struct.unpack_from(">I", data, end - 4)
+        if zlib.crc32(data[pos:end - 4]) & 0xFFFFFFFF != crc:
+            break
+        try:
+            record = json.loads(data[pos + 8:pos + 8 + hlen])
+        except ValueError:
+            break
+        if not isinstance(record, dict):
+            break
+        yield record, data[pos + 8 + hlen:end - 4]
+        pos = end
+
+
+def _read_file(path):
+    with open(path, "rb") as fh:
+        return fh.read()
+
+
+class DurableEgress:
+    """把逐包 DRR 队列持久化到本地状态目录的单所有者出口。
+
+    成功返回的入队、发送与核对在返回前已 fsync；进程在修改中途被强制
+    结束时，复原后要么看到完整旧结果、要么看到完整新结果。发送回调在
+    “本地出口可能已接收但结果未能持久化”时，该次尝试进入待核对清单，
+    对应流退出当前 DRR 访问并被隔离（队首不动、后续报文不得越过），
+    其余流的相对活跃顺序、余额与未结束访问保持不变。这里的“接收”仍
+    只指本地出口完整接收，不承诺 UDP 远端投递。
+
+    目录布局：``meta``（配置，创建时原子写入）、``snapshot``（压缩后的
+    全量状态）、``journal-<代>``（其后的逐条操作记录）。同一目录同一
+    时间只能有一个活跃所有者，由调用方保证。
+    """
+
+    def __init__(self, state_dir, quanta, *, flow_limit=32768, frame_limit=8192):
+        clean = self._validate_config(quanta, flow_limit, frame_limit)
+        self._dir = os.fspath(state_dir)
+        os.makedirs(self._dir, exist_ok=True)
+        self._meta_path = os.path.join(self._dir, _DURABLE_META)
+        self._snap_path = os.path.join(self._dir, _DURABLE_SNAPSHOT)
+        expected = {"v": 1, "quanta": clean,
+                    "flow_limit": flow_limit, "frame_limit": frame_limit}
+        if os.path.exists(self._meta_path):
+            try:
+                stored = json.loads(_read_file(self._meta_path))
+            except ValueError as exc:
+                raise OSError(f"corrupt meta file in state directory {self._dir!r}") from exc
+            if stored != expected:
+                raise ValueError(
+                    "state directory holds a different configuration; "
+                    "reopen it with the original quanta and capacity limits")
+        else:
+            self._write_file_atomic(
+                self._meta_path, json.dumps(expected, sort_keys=True).encode("utf-8"))
+        self._flow_limit = flow_limit
+        self._frame_limit = frame_limit
+        # 调度完全复用 Egress 的逐包 DRR（_select/_replay），本类只负责
+        # 持久化、崩溃恢复与待核对隔离；pending 中仍是裸报文字节。
+        self._sched = Egress(clean, flow_limit=flow_limit, frame_limit=frame_limit)
+        self._ids = {name: deque() for name in clean}   # 与 pending 平行的报文编号
+        self._uncertain = {}                            # flow -> attempt_id
+        self._total_msgs = 0
+        self._next_msg_id = 1
+        self._next_attempt_id = 1
+        self._gen = 0
+        self._closed = False
+        self._in_callback = False
+        if os.path.exists(self._snap_path):
+            self._load_snapshot(_read_file(self._snap_path))
+        journal_path = self._journal_path(self._gen)
+        existed = os.path.exists(journal_path)
+        self._jfd = os.open(journal_path, os.O_WRONLY | os.O_CREAT | os.O_APPEND)
+        if not existed:
+            _fsync_dir(self._dir)
+        if existed:
+            try:
+                self._replay_records(_iter_records(_read_file(journal_path)))
+            except Exception:
+                os.close(self._jfd)
+                raise
+        self._journal_bytes = os.fstat(self._jfd).st_size
+        self._gc_stray_files()
+
+    # ------------------------------------------------------------------
+    # 配置与状态文件
+    # ------------------------------------------------------------------
+    @staticmethod
+    def _validate_config(quanta, flow_limit, frame_limit):
+        if (type(flow_limit) is not int or type(frame_limit) is not int
+                or not 1 <= frame_limit <= min(flow_limit, _DURABLE_MAX_FRAME_LIMIT)
+                or flow_limit > _DURABLE_MAX_FLOW_LIMIT):
+            raise ValueError("capacity must satisfy 1 <= frame_limit <= "
+                             "min(flow_limit, 8192) and flow_limit <= 32768")
+        try:
+            items = list(quanta.items())
+        except AttributeError:
+            raise ValueError("quanta must be a mapping of flow name to quantum") from None
+        if not 1 <= len(items) <= _DURABLE_MAX_FLOWS:
+            raise ValueError("DurableEgress supports 1 to 32 configured flows")
+        clean = {}
+        for name, quantum in items:
+            if (not isinstance(name, str) or not name
+                    or len(name.encode("utf-8")) > _DURABLE_MAX_NAME_BYTES):
+                raise ValueError("flow names must be non-empty strings of at most "
+                                 "64 UTF-8 bytes")
+            if type(quantum) is not int or not 1 <= quantum <= _DURABLE_MAX_QUANTUM:
+                raise ValueError("each quantum must be an integer in 1..65507")
+            clean[name] = quantum
+        return clean
+
+    def _journal_path(self, gen):
+        return os.path.join(self._dir, f"journal-{gen}")
+
+    def _write_file_atomic(self, path, data):
+        tmp = path + ".tmp"
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC)
+        try:
+            _write_all(fd, data)
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        os.rename(tmp, path)
+        _fsync_dir(self._dir)
+
+    def _gc_stray_files(self):
+        keep = {_DURABLE_META, _DURABLE_SNAPSHOT,
+                os.path.basename(self._journal_path(self._gen))}
+        for name in os.listdir(self._dir):
+            if name in keep:
+                continue
+            if name.startswith("journal-") or name in (_DURABLE_META_TMP,
+                                                      _DURABLE_SNAPSHOT_TMP):
+                try:
+                    os.unlink(os.path.join(self._dir, name))
+                except OSError:
+                    pass
+
+    # ------------------------------------------------------------------
+    # 日志与快照
+    # ------------------------------------------------------------------
+    def _append_record(self, record, payload=b""):
+        data = _encode_record(record, payload)
+        _write_all(self._jfd, data)
+        os.fsync(self._jfd)
+        self._journal_bytes += len(data)
+
+    def _maybe_compact(self):
+        if self._journal_bytes > _DURABLE_JOURNAL_CAP:
+            self._compact()
+
+    def _compact(self):
+        gen = self._gen + 1
+        self._write_file_atomic(self._snap_path, self._serialize_snapshot(gen))
+        os.close(self._jfd)
+        new_path = self._journal_path(gen)
+        fd = os.open(new_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_APPEND)
+        os.fsync(fd)
+        _fsync_dir(self._dir)
+        old_path = self._journal_path(self._gen)
+        self._jfd = fd
+        self._gen = gen
+        self._journal_bytes = 0
+        try:
+            os.unlink(old_path)
+        except FileNotFoundError:
+            pass
+        _fsync_dir(self._dir)
+
+    def _serialize_snapshot(self, gen):
+        flows = {}
+        for name, ids in self._ids.items():
+            if ids:
+                pending = self._sched._flows[name].pending
+                flows[name] = [[mid, len(data)] for mid, data in zip(ids, pending)]
+        header = {"t": "snap", "v": 1, "gen": gen,
+                  "next_msg": self._next_msg_id,
+                  "next_attempt": self._next_attempt_id,
+                  "drr": self._drr_state(),
+                  "uncertain": dict(self._uncertain),
+                  "flows": flows}
+        parts = [_encode_record(header)]
+        for name, entries in flows.items():
+            for (mid, size), data in zip(entries, self._sched._flows[name].pending):
+                parts.append(_encode_record(
+                    {"t": "msg", "m": mid, "f": name, "z": size}, data))
+        return b"".join(parts)
+
+    def _load_snapshot(self, data):
+        header = None
+        payloads = {}
+        for record, payload in _iter_records(data):
+            rtype = record.get("t")
+            if rtype == "snap":
+                if header is not None:
+                    raise OSError("corrupt snapshot: duplicate header")
+                header = record
+            elif rtype == "msg":
+                mid = self._rec_int(record, "m")
+                if mid in payloads:
+                    raise OSError("corrupt snapshot: duplicate message")
+                payloads[mid] = payload
+            else:
+                raise OSError("corrupt snapshot: unexpected record")
+        if header is None:
+            raise OSError("corrupt snapshot: missing header")
+        gen = self._rec_int(header, "gen")
+        next_msg = self._rec_int(header, "next_msg")
+        next_attempt = self._rec_int(header, "next_attempt")
+        flows = header.get("flows")
+        uncertain = header.get("uncertain")
+        if not isinstance(flows, dict) or not isinstance(uncertain, dict):
+            raise OSError("corrupt snapshot header")
+        for name, entries in flows.items():
+            state = self._sched._flows.get(name)
+            if state is None or not isinstance(entries, list):
+                raise OSError("corrupt snapshot: unknown flow")
+            for entry in entries:
+                if not isinstance(entry, list) or len(entry) != 2:
+                    raise OSError("corrupt snapshot: bad message entry")
+                mid, size = entry
+                if type(mid) is not int or type(size) is not int:
+                    raise OSError("corrupt snapshot: bad message entry")
+                payload = payloads.get(mid)
+                if payload is None or len(payload) != size:
+                    raise OSError("corrupt snapshot: message payload missing")
+                state.pending.append(payload)
+                state.queued_bytes += size
+                self._ids[name].append(mid)
+                self._total_msgs += 1
+        for name, aid in uncertain.items():
+            if name not in self._sched._flows or type(aid) is not int:
+                raise OSError("corrupt snapshot: bad uncertain entry")
+        self._uncertain = dict(uncertain)
+        self._gen = gen
+        self._next_msg_id = next_msg
+        self._next_attempt_id = next_attempt
+        self._apply_drr(header.get("drr"))
+
+    def _replay_records(self, records):
+        """逐条重放日志。BEGIN 的决议（VOID/COMMIT）若存在必然紧随其后；
+        否则该尝试结果不明，在此刻隔离对应流——与崩溃前的内存行为一致。"""
+        pending = None  # (attempt_id, flow, msg_id)
+        for record, payload in records:
+            rtype = record.get("t")
+            if pending is not None:
+                aid, flow, mid = pending
+                if rtype == "v" and record.get("a") == aid:
+                    pending = None
+                    continue
+                if rtype == "c" and record.get("a") == aid:
+                    self._replay_commit(flow, mid, record.get("d"))
+                    pending = None
+                    continue
+                self._isolate_flow(flow)
+                self._uncertain[flow] = aid
+                pending = None
+            if rtype == "e":
+                self._replay_enqueue(record, payload)
+            elif rtype == "b":
+                aid = self._rec_int(record, "a")
+                flow = record.get("f")
+                mid = self._rec_int(record, "m")
+                if flow not in self._sched._flows:
+                    raise OSError("corrupt journal: unknown flow")
+                pending = (aid, flow, mid)
+                if aid >= self._next_attempt_id:
+                    self._next_attempt_id = aid + 1
+            elif rtype == "s":
+                self._replay_settle(record)
+            elif rtype in ("v", "c"):
+                raise OSError("corrupt journal: resolution without matching begin")
+            else:
+                raise OSError(f"corrupt journal: unknown record type {rtype!r}")
+        if pending is not None:
+            aid, flow, mid = pending
+            self._isolate_flow(flow)
+            self._uncertain[flow] = aid
+
+    def _replay_enqueue(self, record, payload):
+        flow = record.get("f")
+        state = self._sched._flows.get(flow)
+        if state is None:
+            raise OSError("corrupt journal: unknown flow")
+        mid = self._rec_int(record, "m")
+        size = self._rec_int(record, "z")
+        if len(payload) != size:
+            raise OSError("corrupt journal: payload size mismatch")
+        state.pending.append(payload)
+        state.queued_bytes += size
+        self._ids[flow].append(mid)
+        self._total_msgs += 1
+        if mid >= self._next_msg_id:
+            self._next_msg_id = mid + 1
+        self._apply_drr(record.get("d"))
+
+    def _replay_commit(self, flow, mid, drr):
+        state = self._sched._flows[flow]
+        if not self._ids[flow] or self._ids[flow][0] != mid:
+            raise OSError("corrupt journal: commit does not match head message")
+        size = len(state.pending[0])
+        state.pending.popleft()
+        state.queued_bytes -= size
+        self._ids[flow].popleft()
+        self._total_msgs -= 1
+        self._apply_drr(drr)
+
+    def _replay_settle(self, record):
+        aid = self._rec_int(record, "a")
+        ok = record.get("ok")
+        if ok not in (0, 1):
+            raise OSError("corrupt journal: bad settle flag")
+        flow = None
+        for name, known in self._uncertain.items():
+            if known == aid:
+                flow = name
+                break
+        if flow is None:
+            raise OSError("corrupt journal: settle of unknown attempt")
+        del self._uncertain[flow]
+        if ok:
+            state = self._sched._flows[flow]
+            size = len(state.pending[0])
+            state.pending.popleft()
+            state.queued_bytes -= size
+            self._ids[flow].popleft()
+            self._total_msgs -= 1
+        self._apply_drr(record.get("d"))
+
+    @staticmethod
+    def _rec_int(record, key):
+        value = record.get(key)
+        if type(value) is not int:
+            raise OSError(f"corrupt record: field {key!r} is not an integer")
+        return value
+
+    # ------------------------------------------------------------------
+    # DRR 状态快照（每条改变调度的记录都携带事后状态，恢复时直接套用）
+    # ------------------------------------------------------------------
+    def _drr_state(self):
+        return {"a": list(self._sched._active),
+                "s": 1 if self._sched._started_visit else 0,
+                "c": {name: state.credit for name, state in self._sched._flows.items()
+                      if state.credit}}
+
+    def _apply_drr(self, drr):
+        if not isinstance(drr, dict):
+            raise OSError("corrupt state: missing DRR snapshot")
+        active = drr.get("a")
+        started = drr.get("s")
+        credits = drr.get("c")
+        if (not isinstance(active, list) or started not in (0, 1)
+                or not isinstance(credits, dict)):
+            raise OSError("corrupt state: bad DRR snapshot")
+        if (len(set(active)) != len(active)
+                or any(name not in self._sched._flows for name in active)):
+            raise OSError("corrupt state: bad active list")
+        self._sched._active = deque(active)
+        self._sched._started_visit = bool(started)
+        for name, state in self._sched._flows.items():
+            credit = credits.get(name, 0)
+            if type(credit) is not int:
+                raise OSError("corrupt state: bad credit")
+            state.credit = credit
+
+    def _isolate_flow(self, flow):
+        """结果不明：该流退出当前 DRR 访问，其余流的顺序、余额与未结束
+        访问保持不变；候选选择产生的普通 DRR 进度一律不提交。"""
+        sched = self._sched
+        if sched._active and sched._active[0] == flow:
+            sched._started_visit = False
+        try:
+            sched._active.remove(flow)
+        except ValueError:
+            pass
+        sched._flows[flow].credit = 0
+
+    # ------------------------------------------------------------------
+    # 公共入口
+    # ------------------------------------------------------------------
+    def _check_open(self):
+        if self._closed:
+            raise ValueError("DurableEgress is closed")
+
+    def _check_reentrant(self):
+        if self._in_callback:
+            raise RuntimeError("DurableEgress is not reentrant")
+
+    def queued_bytes(self, flow):
+        self._check_open()
+        return self._sched._flows[flow].queued_bytes
+
+    def uncertain(self):
+        """当前待核对清单的独立副本：{flow: attempt_id}。"""
+        self._check_open()
+        return dict(self._uncertain)
+
+    def enqueue(self, flow, payload):
+        self._check_open()
+        self._check_reentrant()
+        state = self._sched._flows[flow]
+        if not isinstance(payload, bytes) or not 1 <= len(payload) <= self._frame_limit:
+            raise ValueError("datagram must contain 1 to frame_limit bytes")
+        if state.queued_bytes + len(payload) > self._flow_limit:
+            raise QueueFull(flow)
+        if self._total_msgs >= _DURABLE_MAX_MESSAGES:
+            raise QueueFull(flow)
+        msg_id = self._next_msg_id
+        drr = self._drr_state()
+        becomes_active = not state.pending
+        if becomes_active:
+            drr["a"].append(flow)
+        self._append_record(
+            {"t": "e", "f": flow, "m": msg_id, "z": len(payload), "d": drr}, payload)
+        self._next_msg_id = msg_id + 1
+        state.pending.append(payload)
+        state.queued_bytes += len(payload)
+        self._ids[flow].append(msg_id)
+        self._total_msgs += 1
+        if becomes_active:
+            self._sched._active.append(flow)
+        self._maybe_compact()
+
+    def send_next(self, send):
+        """按逐包 DRR 选一条可发送流的队首，至多回调一次
+        send(flow, attempt_id, payload)；无可发报文返回 None。"""
+        self._check_open()
+        self._check_reentrant()
+        batch = self._sched._select(1)
+        if not batch:
+            return None
+        flow, payload = batch[0]
+        if self._next_attempt_id > _DURABLE_MAX_ATTEMPT_ID:
+            raise OverflowError("attempt id space exhausted")
+        attempt_id = self._next_attempt_id
+        msg_id = self._ids[flow][0]
+        # BEGIN 必须先于回调落盘：此后进程中断，该尝试必然出现在待核对清单。
+        self._append_record({"t": "b", "a": attempt_id, "f": flow, "m": msg_id})
+        self._next_attempt_id = attempt_id + 1
+        self._in_callback = True
+        try:
+            sent = send(flow, attempt_id, payload)
+        except BlockingIOError:
+            # 回调保证一个字节都未被接收：记下 VOID 后原样传播，状态不变。
+            try:
+                self._append_record({"t": "v", "a": attempt_id})
+            except OSError:
+                pass
+            raise
+        except Exception as exc:
+            self._isolate_flow(flow)
+            self._uncertain[flow] = attempt_id
+            raise DeliveryUncertain(flow, attempt_id) from exc
+        except BaseException:
+            self._isolate_flow(flow)
+            self._uncertain[flow] = attempt_id
+            raise
+        finally:
+            self._in_callback = False
+        if type(sent) is not int or sent != len(payload):
+            self._isolate_flow(flow)
+            self._uncertain[flow] = attempt_id
+            raise DeliveryUncertain(flow, attempt_id)
+        self._commit_send(flow, attempt_id, payload)
+        return flow, sent
+
+    def _commit_send(self, flow, attempt_id, payload):
+        saved_drr = self._drr_state()
+        state = self._sched._flows[flow]
+        self._sched._replay(1)
+        msg_id = self._ids[flow].popleft()
+        self._total_msgs -= 1
+        try:
+            self._append_record({"t": "c", "a": attempt_id, "d": self._drr_state()})
+        except OSError:
+            # 确认无法落盘则结果同样不明：回滚内存提交并隔离该流。
+            state.pending.appendleft(payload)
+            state.queued_bytes += len(payload)
+            self._ids[flow].appendleft(msg_id)
+            self._total_msgs += 1
+            self._apply_drr(saved_drr)
+            self._isolate_flow(flow)
+            self._uncertain[flow] = attempt_id
+            raise DeliveryUncertain(flow, attempt_id) from None
+        self._maybe_compact()
+
+    def settle(self, flow, attempt_id, *, accepted):
+        """按本地出口记录核对一次结果不明的尝试；不会调用出口。"""
+        self._check_open()
+        self._check_reentrant()
+        state = self._sched._flows[flow]
+        if type(accepted) is not bool:
+            raise ValueError("accepted must be a strict bool")
+        if type(attempt_id) is not int or self._uncertain.get(flow) != attempt_id:
+            raise ValueError("attempt id is not pending settlement on this flow")
+        rejoin = len(state.pending) > (1 if accepted else 0)
+        drr = self._drr_state()
+        if rejoin:
+            drr["a"].append(flow)
+        self._append_record(
+            {"t": "s", "a": attempt_id, "ok": 1 if accepted else 0, "d": drr})
+        del self._uncertain[flow]
+        if accepted:
+            size = len(state.pending[0])
+            state.pending.popleft()
+            state.queued_bytes -= size
+            self._ids[flow].popleft()
+            self._total_msgs -= 1
+        if rejoin:
+            # 解除隔离：以零余额加入当前活跃队列尾，不重算其他流的进度。
+            state.credit = 0
+            self._sched._active.append(flow)
+        self._maybe_compact()
+
+    def close(self):
+        if getattr(self, "_closed", True):
+            return
+        self._closed = True
+        os.close(self._jfd)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc_info):
+        self.close()
+        return False
+
+    def __del__(self):
+        try:
+            self.close()
+        except Exception:
+            pass
 
 
 # -----------------------------------------------------------------------

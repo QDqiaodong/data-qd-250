@@ -46,6 +46,56 @@ except BlockingIOError:
 # 下一次调用会拿到完全相同的批次顺序；只要出口重新可写即可安全重试。
 ```
 
+## 崩溃可恢复的持久化出口 DurableEgress
+
+`DurableEgress(state_dir, quanta, *, flow_limit=32768, frame_limit=8192)` 把逐包 DRR 队列持久化到本地状态目录：目录不存在时创建，再次打开必须使用等价配置（同一组流名与量子、同一组容量），配置不符报 `ValueError`，原状态仍可用原配置打开。配置支持 1–32 个流，流名为非空且 UTF-8 编码至多 64 字节的字符串，量子为 1–65507 的整数；容量满足 `1 <= frame_limit <= min(flow_limit, 8192)` 且 `flow_limit <= 32768`，全目录同时最多留存 256 条报文。同一目录同一时间只能有一个活跃所有者（调用方保证），回调不得重入；`close()` 释放资源。所有成功返回的入队、发送与核对在返回前已落盘：进程被强制结束后，复原要么看到完整旧结果、要么看到完整新结果。
+
+发送回调变为 `send(flow, attempt_id, payload)`：`attempt_id` 是目录生命周期内不重复的正 64 位有符号整数（耗尽时在调用出口前报 `OverflowError`）。回调返回等于包长的整数表示本地出口完整接收，正常消耗该包并提交 DRR 进度；回调抛 `BlockingIOError` 表示确定本地一个字节都未接收，原样传播，报文与 DRR 顺序不变，下次重试自动换新编号。其他异常或非法返回都意味着结果不明：`send_next` 抛 `DeliveryUncertain`（含 `flow` 与 `attempt_id` 属性），该报文留在队首，对应流退出当前 DRR 访问并被隔离（其余流的相对活跃顺序、余额与未结束访问保持不变），直到核对。进程在回调期间崩溃也一样：重新打开后，凡持久状态无法证明结果的尝试都出现在 `uncertain()` 返回的 `{flow: attempt_id}` 清单里（打开目录本身不会隐式发包）。
+
+调用方查清本地出口的记录后用 `settle(flow, attempt_id, *, accepted)` 核对（`accepted` 只收严格布尔）：`True` 移除待核对的队首一次，`False` 保留原报文在队首；两种情况都解除隔离，若仍有报文，该流以零余额加入当前活跃队列尾，不重算其他流的进度。过期、串流或未登记的编号报 `ValueError`，既不解开隔离也不移除报文。无待核对流时（包括关闭重开后），未出故障的发送顺序与普通 `Egress` 完全一致。
+
+### 什么时候可以直接重试，什么时候必须先核对
+
+- `BlockingIOError`：出口确定一个字节都未接收 → 等出口恢复后直接重试即可。
+- `DeliveryUncertain` 或重启后 `uncertain()` 清单里的尝试：报文可能已被本地出口接收。盲目重发会产生重复，直接丢弃会漏发 —— 必须先查本地出口自己的记录，再 `settle`。
+
+### 最小示例：入队、发送、重开核对
+
+```python
+import os
+import tempfile
+from egress import DeliveryUncertain, DurableEgress
+
+# 模拟“本地出口”：它自己的日志才是判断接收与否的依据。
+egress_log = set()
+
+def sink(flow, attempt_id, payload):
+    egress_log.add(attempt_id)          # 本地出口完整接收了该数据报
+    return len(payload)
+
+with tempfile.TemporaryDirectory() as tmp:
+    state = os.path.join(tmp, "egress-state")
+    eg = DurableEgress(state, {"A": 4, "B": 2})
+    eg.enqueue("A", b"hello")
+    print(eg.send_next(sink))           # ('A', 5)：本地出口已接收
+    eg.enqueue("B", b"bye")
+    eg.close()                          # 进程随时可能退出；已确认的结果都已落盘
+
+    eg = DurableEgress(state, {"A": 4, "B": 2})   # 重开必须等价配置
+    print(eg.uncertain())               # {}：没有结果不明的尝试
+    print(eg.send_next(sink))           # ('B', 3)：DRR 进度跨重启延续
+
+    eg.enqueue("A", b"again")
+    try:
+        eg.send_next(lambda flow, aid, payload: 0)   # 非法返回：结果不明
+    except DeliveryUncertain as exc:
+        # 不要直接重发：先查本地出口记录，再核对。
+        eg.settle(exc.flow, exc.attempt_id,
+                  accepted=exc.attempt_id in egress_log)
+    print(eg.send_next(sink))           # ('A', 5)：未接收的 again 原样重发
+    eg.close()
+```
+
 ## 带截止时间承诺的共享出口 TimedEgress
 
 `TimedEgress(quanta, *, flow_limit=65507, frame_limit=65507)` 在同一个本地出口上维护两类**各自独立的流内 FIFO**：普通生产者仍用 `enqueue(flow, payload)`，按字节 DRR 公平发包，`queued_bytes(flow)` 只统计普通队列；控制生产者用 `enqueue_due(flow, payload, deadline, *, now)` 提交带截止时间的报文。两类队列共用同一组配置流名（最多 4096 个），但不保证跨类顺序；控制队列合计最多 256 条，该数量上限独立于普通流的字节限额，满时报 `QueueFull`。未知流报 `KeyError`；非法帧、超过 4096 个流的配置、非法时刻报 `ValueError`。
@@ -99,6 +149,6 @@ python3 demo.py
 python3 demo_timed.py
 ```
 
-可核对：一个流发三条 2 字节报文、另一个发一条 6 字节报文，实收均为 6 字节；队列满时第四条小报文没有进入出口。`demo_timed.py` 用注入 tick 演示 `TimedEgress` 的整组承诺判定、出口暂不可写重试与叫晚撤下。
+可核对：一个流发三条 2 字节报文、另一个发一条 6 字节报文，实收均为 6 字节；队列满时第四条小报文没有进入出口。`demo_timed.py` 用注入 tick 演示 `TimedEgress` 的整组承诺判定、出口暂不可写重试与叫晚撤下。`tests/test_durable_egress.py` 覆盖 `DurableEgress` 的重开续发、回调拒收重试、子进程崩溃后的待核对恢复、两种核对分支，以及无人值守场景的磁盘占用与写入量预算。
 
 算法参考：M. Shreedhar、G. Varghese，[Efficient Fair Queuing Using Deficit Round-Robin](https://doi.org/10.1109/90.502236)。本库自行实现并允许量子小于最大报文，不承诺每次选包的常数时间。
