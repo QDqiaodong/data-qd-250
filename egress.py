@@ -15,10 +15,16 @@ DRR，控制流在 :meth:`TimedEgress.enqueue_due` 接收时即通过 Lawler
 发送结果不明（回调异常、非法返回或进程在回调期间退出）的尝试进入待核对
 清单，对应流被隔离，其余流继续按原 DRR 进度发送。
 
+:class:`FragmentReceiver` 与 :class:`FragmentEgress` 是配对的 UDP 消息
+分片收发双方：大于路径 UDP 负载的消息按 32 字节对齐切片，接收端只保留
+实际收到的字节并通过报告把覆盖区间反馈给发送端，发送端据此在窄路径上
+只补发缺口。
+
 调度器是单所有者、不可重入的：回调期间不得再次调用同一出口的入队、
 预留或发送接口。确认仅表示本地出口接收了这些数据报，不代表远端收到。
 """
 
+import bisect
 import json
 import os
 import struct
@@ -1259,3 +1265,517 @@ class TimedEgress(Egress):
                     # 它不在队首，也延续同一访问而不再加量子。
                     self._visit_owner = name
                 self._refresh_ticket(state)
+
+
+
+# -----------------------------------------------------------------------
+# UDP 消息分片：配对的接收端 FragmentReceiver 与发送端 FragmentEgress
+# -----------------------------------------------------------------------
+_FRAG_HEADER = struct.Struct("!HIII")
+FRAG_HEADER_SIZE = _FRAG_HEADER.size          # 14 字节
+FRAG_MAX_DATAGRAM = 1232
+FRAG_ALIGN = 32
+FRAG_MAX_FLOWS = 256
+FRAG_MAX_MESSAGE = 262144
+FRAG_MAX_SEQ = (1 << 32) - 1
+FRAG_MAX_RANGES = 4096
+_FRAG_EGRESS_MAX_MESSAGES = 4
+_FRAG_EGRESS_BYTES_CAP = 8 * 1024 * 1024
+
+
+def _strict_int(value):
+    """分片接口的整数入口一律拒绝 bool。"""
+    return type(value) is int
+
+
+def _merge_ranges(ranges):
+    """把 (start, end) 区间序列合并为按偏移排列、相接即合并的元组列表。"""
+    ordered = sorted(ranges)
+    merged = []
+    for start, end in ordered:
+        if merged and start <= merged[-1][1]:
+            if end > merged[-1][1]:
+                merged[-1] = (merged[-1][0], end)
+        else:
+            merged.append((start, end))
+    return merged
+
+
+def pack_fragment(flow, seq, total, offset, content):
+    """按线上格式 !HIII 编码一个分片，供示例与测试独立解码时对照。"""
+    return _FRAG_HEADER.pack(flow, seq, total, offset) + content
+
+
+def decode_fragment(datagram):
+    """解析一个 UDP 负载为 (flow, seq, total, offset, content)。"""
+    flow, seq, total, offset = _FRAG_HEADER.unpack_from(datagram)
+    return flow, seq, total, offset, datagram[FRAG_HEADER_SIZE:]
+
+
+class _RecvMessage:
+    """接收端单条未完成消息的保留状态。
+
+    pieces 按起始偏移升序维护，每项为 ``(start, end, payload)``，payload
+    恰好覆盖 [start, end)。冲突分片在写入前整片拒绝，因此同位置只会有
+    一种值；配合 :meth:`FragmentReceiver.receive` 的邻居检查，分片到达
+    与报告合并都只与常数个邻居相关，不随已到分片数平方增长。
+    """
+
+    __slots__ = ("total", "pieces", "starts", "retained")
+
+    def __init__(self, total):
+        self.total = total
+        self.pieces = []
+        self.starts = []
+        self.retained = 0
+
+
+class FragmentReceiver:
+    """分片消息接收端：每流只保留当前期望序号的一条未完成消息。
+
+    分片可乱序、可重复，也可以用不同切分方式重到；同一字节位置出现
+    不同内容时整片拒绝（:class:`ValueError`），同值重叠只计一次。
+    超出 ``receive_budget`` 的分片抛 :class:`QueueFull` 且整片拒绝，
+    包括会恰好补齐消息但超预算的情形。消息首次补齐时由 :meth:`receive`
+    交付一次；已交付序号的合法旧分片一律返回 ``None``。
+    """
+
+    def __init__(self, flows, *, receive_budget=1048576):
+        try:
+            flow_set = set(flows)
+        except TypeError:
+            raise ValueError("flows must be an iterable of flow numbers") from None
+        if not 1 <= len(flow_set) <= FRAG_MAX_FLOWS:
+            raise ValueError("FragmentReceiver supports 1 to 256 flows")
+        for flow in flow_set:
+            if not _strict_int(flow) or not 1 <= flow <= 65535:
+                raise ValueError("flow numbers must be ints in 1..65535")
+        if not _strict_int(receive_budget) or not 1 <= receive_budget <= 1048576:
+            raise ValueError("receive_budget must be an int in 1..1048576")
+        self._flows = flow_set
+        self._budget = receive_budget
+        self._retained_bytes = 0
+        self._expected = {flow: 1 for flow in flow_set}
+        self._pending = {}      # flow -> _RecvMessage
+
+    # ------------------------------------------------------------------
+    def receive(self, datagram):
+        if not isinstance(datagram, (bytes, bytearray, memoryview)):
+            raise ValueError("datagram must be a bytes-like object")
+        if len(datagram) > FRAG_MAX_DATAGRAM or len(datagram) <= FRAG_HEADER_SIZE:
+            raise ValueError("malformed fragment datagram")
+        try:
+            flow, seq, total, offset = _FRAG_HEADER.unpack_from(datagram)
+        except struct.error as exc:
+            raise ValueError("malformed fragment datagram") from exc
+        content = datagram[FRAG_HEADER_SIZE:]
+        if not isinstance(content, bytes):
+            content = bytes(content)
+        end = offset + len(content)
+
+        if flow not in self._flows:
+            raise KeyError(flow)
+        if not (_strict_int(seq) and _strict_int(total) and _strict_int(offset)):
+            raise ValueError("fragment header fields must be plain integers")
+        if not 1 <= seq <= FRAG_MAX_SEQ:
+            raise ValueError("invalid message sequence number")
+        if not 1 <= total <= FRAG_MAX_MESSAGE:
+            raise ValueError("invalid declared message length")
+        if offset % FRAG_ALIGN or not 0 <= offset < total:
+            raise ValueError("fragment offset must be 32-aligned and inside the message")
+        if end > total:
+            raise ValueError("fragment content must stay within the declared message")
+        if end != total and end % FRAG_ALIGN:
+            raise ValueError("non-final fragment end must be 32-aligned")
+
+        expected = self._expected[flow]
+        if seq < expected:
+            # 已交付序号的合法旧分片：静默忽略，不改变任何进度。
+            return None
+        if seq > expected:
+            raise ValueError("sequence number is ahead of the expected one")
+
+        partial = self._pending.get(flow)
+        if partial is None:
+            partial = _RecvMessage(total)
+        elif partial.total != total:
+            raise ValueError("conflicting total length for the same pending message")
+
+        # pieces 按起始偏移升序且同值重叠已被此前的检查保证，因此新片只需
+        # 与插入位置左右两侧可能重叠的邻居核对；其余分片要么完全在左侧
+        # （end <= offset），要么起始偏移已在新片之后，逐次向左/向右检查
+        # 即可，避免对全部已保留分片做平方级扫描。
+        pos = bisect.bisect_left(partial.starts, offset)
+        check = pos - 1
+        while check >= 0:
+            piece_start, piece_end, piece = partial.pieces[check]
+            if piece_end <= offset:
+                break
+            if piece[offset - piece_start:piece_end - piece_start] != content[:piece_end - offset]:
+                raise ValueError("overlapping fragment carries conflicting bytes")
+            check -= 1
+        check = pos
+        while check < len(partial.pieces):
+            piece_start, piece_end, piece = partial.pieces[check]
+            if piece_start >= end:
+                break
+            overlap = end - piece_start if piece_end > end else piece_end - piece_start
+            if piece[:overlap] != content[piece_start - offset:piece_start - offset + overlap]:
+                raise ValueError("overlapping fragment carries conflicting bytes")
+            check += 1
+
+        # 新片与已保留区间的并集长度即 retained + 新增字节。先把新区间按
+        # 起始偏移插入有序序列，再线性扫描求并集；此时还没有真正写入，
+        # 任何拒绝都不改变接收状态。
+        staged = (partial.pieces[:pos]
+                  + [(offset, end, content)]
+                  + partial.pieces[pos:])
+        union = 0
+        merge_start = merge_end = -1
+        for piece_start, piece_end, _ in staged:
+            if merge_start < 0:
+                merge_start, merge_end = piece_start, piece_end
+            elif piece_start > merge_end:
+                union += merge_end - merge_start
+                merge_start, merge_end = piece_start, piece_end
+            elif piece_end > merge_end:
+                merge_end = piece_end
+        if merge_start >= 0:
+            union += merge_end - merge_start
+        added = union - partial.retained
+        if added <= 0:
+            # 完全同值重叠：无新字节，直接忽略。
+            return None
+        if self._retained_bytes + added > self._budget:
+            raise QueueFull(flow)
+
+        partial.pieces = staged
+        partial.starts.insert(pos, offset)
+        partial.retained += added
+        self._retained_bytes += added
+        self._pending[flow] = partial
+        if partial.retained == total and partial.pieces[0][0] == 0 \
+                and partial.pieces[-1][1] == total:
+            return self._deliver(flow, partial)
+        return None
+
+    def _deliver(self, flow, partial):
+        message = bytearray(partial.total)
+        for start, stop, piece in partial.pieces:
+            message[start:stop] = piece
+        self._retained_bytes -= partial.retained
+        del self._pending[flow]
+        delivered_seq = self._expected[flow]
+        self._expected[flow] = delivered_seq + 1
+        return flow, delivered_seq, bytes(message)
+
+    # ------------------------------------------------------------------
+    def report(self, flow, seq):
+        if flow not in self._flows:
+            raise KeyError(flow)
+        if not _strict_int(seq) or not 1 <= seq <= FRAG_MAX_SEQ:
+            raise ValueError("invalid message sequence number")
+        expected = self._expected[flow]
+        if seq < expected:
+            # 即使先前的完成报告丢失，已交付序号仍可重复查询。
+            return True, ()
+        if seq > expected:
+            raise ValueError("sequence number is ahead of the expected one")
+        partial = self._pending.get(flow)
+        if partial is None:
+            return False, ()
+        ranges = tuple(_merge_ranges(
+            [(start, stop) for start, stop, _ in partial.pieces]))
+        return False, ranges
+
+
+class _FragMessage:
+    """发送端单条消息的留存内容、累计报告覆盖与当前补发轮游标。"""
+
+    __slots__ = ("flow", "seq", "payload", "total", "covered", "cursor")
+
+    def __init__(self, flow, seq, payload):
+        self.flow = flow
+        self.seq = seq
+        self.payload = payload
+        self.total = len(payload)
+        self.covered = []          # 合并后的已报告覆盖区间
+        self.cursor = 0            # 当前补发轮已成功交给本地出口的偏移上界
+
+
+class _FragFlow:
+    __slots__ = ("quantum", "limit", "queue", "next_seq", "credit")
+
+    def __init__(self, quantum, limit):
+        self.quantum = quantum
+        self.limit = limit
+        self.queue = deque()       # _FragMessage
+        self.next_seq = 1
+        self.credit = 0
+
+
+class FragmentEgress:
+    """分片消息发送端：逐包 DRR 共享 UDP 出口，按接收报告只补发缺口。
+
+    每条消息入队获得本流递增序号（不回绕，耗尽报 :class:`OverflowError`），
+    同流最多留存 4 条、整实例最多 8 MiB 内容，满时报 :class:`QueueFull`，
+    容量拒绝不消耗序号。:meth:`feedback` 提交配对接收端的报告：未完成
+    报告只增覆盖并以累计覆盖重启一轮补发，完成报告才移除队首、释放容量
+    并让下一条消息取得发送资格。:meth:`send_next` 沿逐包 DRR 发送当前轮
+    尚未成功、且未被报告覆盖的字节；一次本地发送成功只说明本地出口接收
+    了该 UDP 负载，不代表接收端拿到。
+    """
+
+    def __init__(self, quanta, packet_limits):
+        if not isinstance(quanta, dict) or not isinstance(packet_limits, dict):
+            raise ValueError("quanta and packet_limits must be mappings")
+        if not quanta or set(quanta) != set(packet_limits):
+            raise ValueError("quanta and packet_limits must share the same flows")
+        self._flows = {}
+        for flow, quantum in quanta.items():
+            if not _strict_int(flow) or not 1 <= flow <= 65535:
+                raise ValueError("flow numbers must be ints in 1..65535")
+            if not _strict_int(quantum) or not 1 <= quantum <= 65507:
+                raise ValueError("each quantum must be an int in 1..65507")
+            limit = packet_limits[flow]
+            if not _strict_int(limit) or not 46 <= limit <= FRAG_MAX_DATAGRAM:
+                raise ValueError("packet limits must be ints in 46..1232")
+            self._flows[flow] = _FragFlow(quantum, limit)
+        self._active = deque()
+        self._visit_open = False
+        self._total_bytes = 0
+        self._in_callback = False
+
+    # ------------------------------------------------------------------
+    def _guard(self):
+        if self._in_callback:
+            raise RuntimeError("FragmentEgress is not reentrant")
+
+    def enqueue(self, flow, message):
+        self._guard()
+        state = self._flows[flow]
+        if not isinstance(message, bytes) or not 1 <= len(message) <= FRAG_MAX_MESSAGE:
+            raise ValueError("message must be 1..262144 bytes")
+        if len(state.queue) >= _FRAG_EGRESS_MAX_MESSAGES:
+            raise QueueFull(flow)
+        if self._total_bytes + len(message) > _FRAG_EGRESS_BYTES_CAP:
+            raise QueueFull(flow)
+        if state.next_seq > FRAG_MAX_SEQ:
+            raise OverflowError("per-flow sequence space exhausted")
+        seq = state.next_seq
+        state.next_seq += 1
+        state.queue.append(_FragMessage(flow, seq, message))
+        self._total_bytes += len(message)
+        if len(state.queue) == 1:
+            self._active.append(flow)
+        return seq
+
+    def set_packet_limit(self, flow, limit):
+        self._guard()
+        if flow not in self._flows:
+            raise KeyError(flow)
+        if not _strict_int(limit) or not 46 <= limit <= FRAG_MAX_DATAGRAM:
+            raise ValueError("packet limit must be an int in 46..1232")
+        # 只改约束：不重启补发轮次，也不动 DRR 余额与活跃次序。
+        self._flows[flow].limit = limit
+        return None
+
+    # ------------------------------------------------------------------
+    def feedback(self, flow, seq, report):
+        self._guard()
+        if flow not in self._flows:
+            raise KeyError(flow)
+        state = self._flows[flow]
+        if not _strict_int(seq) or not 1 <= seq <= FRAG_MAX_SEQ:
+            raise ValueError("invalid message sequence number")
+        complete, ranges = self._validate_report_shape(report)
+        if seq > state.next_seq - 1:
+            raise ValueError("report targets a sequence number that was never allocated")
+        head = state.queue[0] if state.queue else None
+        if head is None or seq < head.seq:
+            # 已完成移除的序号：迟到报告不产生动作。
+            return None
+        if seq > head.seq:
+            raise ValueError("report does not target the current head message")
+        self._validate_ranges_against(head, complete, ranges)
+        if complete:
+            self._remove_head(flow, state)
+            return None
+        # 未完成报告：只增覆盖，较旧报告无法抹去较新的覆盖。
+        head.covered = _merge_ranges(head.covered + list(ranges))
+        # 以累计覆盖重新开始一轮补发：游标归零，DRR 位置与余额保持不变。
+        head.cursor = 0
+        if flow not in self._active:
+            state.credit = 0
+            self._active.append(flow)
+        return None
+
+    def _remove_head(self, flow, state):
+        head = state.queue.popleft()
+        self._total_bytes -= head.total
+        state.credit = 0
+        try:
+            pos = list(self._active).index(flow)
+        except ValueError:
+            pos = -1
+        if pos == 0:
+            self._active.popleft()
+            self._visit_open = False
+        elif pos > 0:
+            del self._active[pos]
+        if state.queue:
+            # 下一条消息取得发送资格：以零余额加入当前活跃队列尾。
+            self._active.append(flow)
+
+    @staticmethod
+    def _validate_report_shape(report):
+        if not isinstance(report, tuple) or len(report) != 2:
+            raise ValueError("report must be a (complete, ranges) tuple")
+        complete, ranges = report
+        if not isinstance(complete, bool):
+            raise ValueError("report complete flag must be a strict bool")
+        if not isinstance(ranges, tuple) or len(ranges) > FRAG_MAX_RANGES:
+            raise ValueError("report ranges must be a tuple of at most 4096 entries")
+        previous_end = 0
+        for index, item in enumerate(ranges):
+            if not isinstance(item, tuple) or len(item) != 2:
+                raise ValueError("each report range must be a (start, end) tuple")
+            start, end = item
+            if not (_strict_int(start) and _strict_int(end)) or not 0 <= start < end:
+                raise ValueError("report ranges must be non-empty non-negative integer ranges")
+            if index and start <= previous_end:
+                raise ValueError("report ranges must be ordered, disjoint and merged")
+            previous_end = end
+        return complete, ranges
+
+    @staticmethod
+    def _validate_ranges_against(head, complete, ranges):
+        total = head.total
+        if complete:
+            if ranges:
+                raise ValueError("a complete report must carry empty ranges")
+            return
+        for start, end in ranges:
+            if start >= total or end > total:
+                raise ValueError("report range lies outside the message")
+            if start % FRAG_ALIGN:
+                raise ValueError("report range starts must be 32-aligned")
+            if end != total and end % FRAG_ALIGN:
+                raise ValueError("report range ends must be 32-aligned except the message tail")
+        if sum(end - start for start, end in ranges) >= total:
+            raise ValueError("incomplete report must leave at least one byte missing")
+
+    # ------------------------------------------------------------------
+    def send_next(self, send):
+        self._guard()
+        if not callable(send):
+            raise ValueError("send must be callable")
+        while self._active:
+            flow = self._active[0]
+            state = self._flows[flow]
+            head = state.queue[0]
+            if not self._visit_open:
+                state.credit += state.quantum
+                self._visit_open = True
+            fragment, offset, length = self._next_fragment(head, state.limit)
+            if fragment is None:
+                # 本轮发完或已被报告覆盖至无可发字节：结束本流访问。
+                self._active.popleft()
+                self._visit_open = False
+                state.credit = 0
+                continue
+            cost = len(fragment)
+            if cost > state.credit:
+                self._handle_shortfall(flow)
+                continue
+            self._in_callback = True
+            try:
+                sent = send(fragment)
+            finally:
+                self._in_callback = False
+            if not _strict_int(sent) or sent != cost:
+                raise OSError("egress sink did not accept the whole datagram")
+            state.credit -= cost
+            head.cursor = offset + length
+            if head.cursor >= head.total:
+                # 本轮全部缺口已交给本地出口：等待下一份报告再激活。
+                self._active.popleft()
+                self._visit_open = False
+                state.credit = 0
+            return flow, head.seq, cost
+        return None
+
+    def _handle_shortfall(self, flow):
+        """队首分片超出余额：复用 Egress 的 DRR 干等期推算，避免空转。"""
+        state = self._flows[flow]
+        need = {}
+        for other in self._active:
+            other_state = self._flows[other]
+            other_head = other_state.queue[0]
+            other_cost = self._peek_cost(other_head, other_state.limit)
+            short = other_cost - other_state.credit
+            need[other] = (short + other_state.quantum - 1) // other_state.quantum
+        order = list(self._active)
+        n = len(order)
+        if min(need.values()) == 1:
+            # 有流再访问一次即够格：普通轮转，一轮之内必到它。
+            self._active.rotate(-1)
+            self._visit_open = False
+            return
+        # 真干等期：所有活跃流都还需至少两次加量子访问。
+        pos = [n - 1] + list(range(n - 1))
+        winner = order[0]
+        win_slot = pos[0] + (need[winner] - 1) * n
+        for i in range(1, n):
+            other = order[i]
+            slot = pos[i] + (need[other] - 1) * n
+            if slot < win_slot:
+                win_slot = slot
+                winner = other
+        visits = {}
+        for i, other in enumerate(order):
+            p = pos[i]
+            visits[other] = ((win_slot - 1 - p) // n + 1) if p < win_slot else 0
+        rotated = deque(order)
+        while rotated[0] != winner:
+            rotated.rotate(-1)
+        for other in order:
+            self._flows[other].credit += visits[other] * self._flows[other].quantum
+        self._active = rotated
+        self._visit_open = False
+
+    @staticmethod
+    def _skip_covered(head, offset):
+        """偏移落入已报告覆盖区间时跳到区间末尾。"""
+        for start, end in head.covered:
+            if start <= offset < end:
+                return end
+        return offset
+
+    def _peek_cost(self, head, limit):
+        fragment, _, _ = self._next_fragment(head, limit)
+        return len(fragment) if fragment is not None else 0
+
+    def _next_fragment(self, head, limit):
+        """取当前缺口内符合对齐与包长约束的最长前缀，不跨越已报告区间。
+
+        返回 ``(datagram, offset, length)``；本轮无可发字节时返回
+        ``(None, 0, 0)``。
+        """
+        offset = self._skip_covered(head, head.cursor)
+        if offset >= head.total:
+            return None, 0, 0
+        gap_end = head.total
+        for start, _end in head.covered:
+            if offset < start:
+                gap_end = start
+                break
+        max_payload = limit - FRAG_HEADER_SIZE
+        length = min(max_payload, gap_end - offset)
+        if offset + length != head.total:
+            length -= length % FRAG_ALIGN
+            if length <= 0:
+                return None, 0, 0
+        datagram = _FRAG_HEADER.pack(
+            head.flow, head.seq, head.total, offset) + head.payload[offset:offset + length]
+        return datagram, offset, length

@@ -139,6 +139,67 @@ while eg._due or eg._active:
 
 完整可运行示例见 `demo_timed.py`，分别演示接收阶段不可行、出口暂不可写、调用太晚三种处理。
 
+## UDP 消息分片：FragmentEgress / FragmentReceiver
+
+消息可能大于路径允许的 UDP 负载，路径切换后原来能发的分片也可能变得过大。`FragmentReceiver(flows, *, receive_budget=1048576)` 与 `FragmentEgress(quanta, packet_limits)` 是配对的收发双方，共享 1–256 个整数流号（1–65535）。每个 UDP 负载以大端 `!HIII` 编码 14 字节头（流号、消息序号、消息总长、分片起始偏移），后接原始内容，整包至多 1232 字节；偏移与非尾片结束位置都是 32 的倍数，左闭右开，无应用级填充。可用模块级 `pack_fragment` / `decode_fragment` 独立编解码。
+
+### 本地接收与完整消息交付是两件事
+
+- `FragmentReceiver.receive(datagram)` 的返回值区分两层含义：返回 `None` 只表示这个 UDP 负载被本地接收（或属于已交付序号的旧分片、或同值重复），**不代表消息完整**；只有某条消息首次补齐时才返回一次 `(flow, seq, message_bytes)`。冲突字节、超前序号、总长不一致、非法线格式报 `ValueError`，未知流报 `KeyError`，超 `receive_budget` 报 `QueueFull`，两种拒绝都整片生效、不改变接收进度。
+- `FragmentEgress.send_next(send)` 成功只说明本地出口完整接收了该 UDP 负载（回调返回等于整包长度的整数），不代表接收端拿到。短写或非法返回报 `OSError`、回调异常原样传播，两种失败都不推进分片游标与 DRR，重试给出相同数据报。
+
+### 何时送回报告、何时显式补发
+
+接收端不会主动联系发送端。调用方在合适的时机调用 `receiver.report(flow, seq)` 取得 `(complete, ranges)`：未完成时 `ranges` 是接收端**实际保留**的字节区间（按偏移排列、相接合并），完成后返回 `(True, ())` 且可重复查询。把该报告原样交给 `egress.feedback(flow, seq, report)`：
+
+- 未完成报告只增覆盖并**自动重启一轮补发**——发送端以累计覆盖重新从低偏移发送缺口，已被报告覆盖的字节不会重发，已报告区间不会被分片跨越；调用方随后继续驱动 `send_next` 即可，不需要也没有单独的“补发”开关。
+- 完成报告才把消息移出队首、释放发送侧容量，并让同流下一条消息取得发送资格。等待报告期间同流不得越过队首，其他有可发分片的流仍按 DRR 正常发送。
+- 路径缩窄时调用 `set_packet_limit(flow, limit)`：只改后续包长约束，不重置 DRR、也不重启补发轮次。
+
+### 最小可运行示例
+
+```python
+from egress import FragmentEgress, FragmentReceiver, decode_fragment
+
+message = bytes((i * 7 + 3) % 256 for i in range(160))
+receiver = FragmentReceiver({1, 2})
+egress = FragmentEgress(quanta={1: 512, 2: 256},
+                        packet_limits={1: 78, 2: 78})
+seq = egress.enqueue(1, message)          # 返回本流消息序号（从 1 递增）
+
+on_wire = []
+def local_sink(datagram):
+    on_wire.append(datagram)             # 模拟共享 UDP 出口的本地接收
+    return len(datagram)
+
+# 首次发送：78 字节包长下切成 [0,64) [64,128) [128,160)
+while egress.send_next(local_sink) is not None:
+    pass
+
+# 模拟丢包：只把尾片和首片送到接收端（乱序、重复都合法）
+receiver.receive(on_wire[2])
+receiver.receive(on_wire[0])
+receiver.receive(on_wire[0])             # 同值重复只计一次
+print(receiver.report(1, seq))           # (False, ((0, 64), (128, 160)))
+
+# 路径缩窄到 46；把接收端实际保留的字节报告送回发送端，触发缺口补发
+egress.set_packet_limit(1, 46)
+egress.feedback(1, seq, receiver.report(1, seq))
+repair = []
+while True:
+    result = egress.send_next(lambda d: (repair.append(d), len(d))[1])
+    if result is None:
+        break                            # 缺口已全部交给本地出口
+
+# 补发包到达后消息才完整交付；receive 的 None 与交付元组不要混淆
+for gram in repair:
+    delivered = receiver.receive(gram)
+assert delivered == (1, seq, message)
+
+# 完成报告回传，发送端才释放该消息、放行同流下一条
+egress.feedback(1, seq, receiver.report(1, seq))   # (True, ())
+```
+
 ## 本地运行
 
 Python 3.9+，仅标准库；输入为自制数据报，网络只用回环。
@@ -147,8 +208,9 @@ Python 3.9+，仅标准库；输入为自制数据报，网络只用回环。
 python3 -m unittest discover -s tests -v
 python3 demo.py
 python3 demo_timed.py
+python3 demo_fragment.py
 ```
 
-可核对：一个流发三条 2 字节报文、另一个发一条 6 字节报文，实收均为 6 字节；队列满时第四条小报文没有进入出口。`demo_timed.py` 用注入 tick 演示 `TimedEgress` 的整组承诺判定、出口暂不可写重试与叫晚撤下。`tests/test_durable_egress.py` 覆盖 `DurableEgress` 的重开续发、回调拒收重试、子进程崩溃后的待核对恢复、两种核对分支，以及无人值守场景的磁盘占用与写入量预算。
+可核对：一个流发三条 2 字节报文、另一个发一条 6 字节报文，实收均为 6 字节；队列满时第四条小报文没有进入出口。`demo_timed.py` 用注入 tick 演示 `TimedEgress` 的整组承诺判定、出口暂不可写重试与叫晚撤下。`tests/test_durable_egress.py` 覆盖 `DurableEgress` 的重开续发、回调拒收重试、子进程崩溃后的待核对恢复、两种核对分支，以及无人值守场景的磁盘占用与写入量预算。`tests/test_fragment.py` 覆盖分片收发的乱序/重复/冲突整片拒绝、接收预算、按报告窄路径补发与短写重试、逐包 DRR 字节计费，并在独立子进程中用 `tracemalloc` 核对 256 流声明大消息时的净峰值内存低于 8 MiB。
 
 算法参考：M. Shreedhar、G. Varghese，[Efficient Fair Queuing Using Deficit Round-Robin](https://doi.org/10.1109/90.502236)。本库自行实现并允许量子小于最大报文，不承诺每次选包的常数时间。
