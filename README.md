@@ -200,6 +200,83 @@ assert delivered == (1, seq, message)
 egress.feedback(1, seq, receiver.report(1, seq))   # (True, ())
 ```
 
+## 遥测接收网关：订阅回放与发布背压 TelemetryGateway
+
+`TelemetryGateway(flows, *, receive_budget=1048576, delivery_budget=4194304, delivery_slots=4096, replay_limit=128)` 直接接收 `FragmentEgress` 发出的 UDP 负载，把补齐后的完整消息发布给本地订阅者，并让稍晚上线的订阅者先补读近期消息再接着读新消息。它沿用 `FragmentReceiver` 的流号、`!HIII` 线格式、每流序号与分片语义；分片预算 `receive_budget` 的范围与计数口径完全不变，补齐消息的末片同样受该预算检查。
+
+### 发布与容量
+
+- `receive(datagram)` 在未补齐、或收到合法旧片时返回 `None`；某条消息首次补齐时返回 `(publication_id, flow, seq)`。`publication_id` 在实例内从 1 全局递增。非法线格式、冲突、超前序号、未知流、分片预算不足沿用接收端原有错误。
+- 交付侧由 `delivery_budget`（1–4194304 字节）与 `delivery_slots`（1–4096 条）共同限制**同一组实际保留的发布记录**：同一发布的正文被多个订阅者持有、或同时留在回放窗口，也只计一条、一份长度；内容相同但发布编号不同的消息分别计费。`buffered_bytes()` 返回这个字节总量。
+- 仅当没有匹配订阅且 `replay_limit == 0` 时，发布可直接完成、不保留正文，但仍返回编号并推进该流。
+- 只有合法、通过分片预算检查且会补齐消息的分片才会检查交付容量。放不下时抛 `PublishFull`（`QueueFull` 的子类）。**该分片整片未接收**：报告保留调用前的区间与未完成状态，编号、回放窗口、订阅可读内容、其他流的组装进度都不变，同一末片可原样重试。
+- `report(flow, seq)` 返回 `(complete, ranges)`，与接收端契约一致，可直接交给 `FragmentEgress.feedback`。完成只表示完整消息已在网关发布，订阅者可以稍后处理；发送端取得该完成报告后才能发送同流下一条。
+
+### 订阅、回放与逐订阅确认
+
+- `subscribe(flows, *, replay=0)` 新建订阅，`flows` 是已配置的 1–256 个流号集合，`replay` 为 0–128。返回实例内从 1 递增、注销后也不复用的整数句柄（上限 `2**63-1`，耗尽报 `OverflowError`）；同时最多 64 个订阅，满报 `QueueFull`。订阅先取得当时回放窗口中最近的至多 `replay` 条匹配消息，再接收创建后成功发布的所有匹配消息，两部分按 `publication_id` 升序交付。创建订阅只引用已有窗口历史，不增加当前计费容量。
+- `peek(handle)` 返回该订阅第一条待确认的 `(publication_id, flow, seq, message_bytes)` 或 `None`；`ack(handle, publication_id)` 只允许确认当前队首，成功返回 `None`。别的订阅是否已确认不影响当前资格。越过队首、重复确认、空订阅确认报 `ValueError`；非法句柄形状报 `ValueError`，形状合法但未知或已注销的句柄报 `KeyError`。`unsubscribe(handle)` 释放该订阅全部交付义务。
+- 确认或注销会释放已不属于任何订阅、也不在回放窗口中的记录；它们本身不会缩短或扩长回放窗口。
+
+### 回放窗口的后缀规则
+
+每次成功发布后，若 `replay_limit > 0`，回放窗口是「上一次仍对新订阅可见的发布 + 本次发布」中按发布顺序可保留的**最长连续后缀**，条数不超过 `replay_limit`。计算容量时先计入所有订阅尚未确认的消息，同一消息与窗口重叠只计一次；该后缀必须包含本次发布。若连「必须保留的交付义务 + 本次发布」都放不下，则发布失败。较老记录可因既有订阅继续占容量，但一旦退出窗口就不能再被新订阅回放、也不能因后来容量释放而复活。`replay_limit == 0` 时窗口始终为空。
+
+### 最小可运行示例：回放、逐订阅确认、报告未完成时等待补发
+
+```python
+from egress import FragmentEgress, PublishFull, TelemetryGateway
+
+gateway = TelemetryGateway({1}, delivery_budget=64, delivery_slots=2,
+                           replay_limit=2)
+sender = FragmentEgress({1: 512}, {1: 46})
+
+def deliver():
+    """把发送端当前可发的分片逐片交给网关（本地出口须返回整包长度）。"""
+    while True:
+        def sink(datagram):
+            gateway.receive(datagram)      # 某片可能补齐并发布一条完整消息
+            return len(datagram)
+        if sender.send_next(sink) is None:
+            return
+
+# 先发布两条 32 字节消息，构成回放历史（发布 1、2）。
+seq1 = sender.enqueue(1, b"a" * 32)
+deliver()
+sender.feedback(1, seq1, gateway.report(1, seq1))   # 完成报告才释放队首
+seq2 = sender.enqueue(1, b"b" * 32)
+deliver()
+sender.feedback(1, seq2, gateway.report(1, seq2))
+
+# 稍晚上线的订阅者：先补读窗口里最近 2 条历史，再接着读后续新消息。
+sub = gateway.subscribe({1}, replay=2)
+print(gateway.peek(sub)[:3])           # (1, 1, 1)（发布 1，尚未确认）
+
+# 一条 64 字节消息切成 [0,32) [32,64)：首片后交付侧已满。
+seq3 = sender.enqueue(1, b"x" * 64)
+first = []
+sender.send_next(lambda d: (first.append(d), len(d))[1])
+gateway.receive(first[0])              # [0,32) 到达，返回 None
+try:
+    second = []
+    sender.send_next(lambda d: (second.append(d), len(d))[1])
+    gateway.receive(second[0])         # 补齐但放不下 -> PublishFull
+except PublishFull:
+    # 报告仍为未完成；把实际报告交回发送端，等它只补发缺口。
+    sender.feedback(1, seq3, gateway.report(1, seq3))
+
+# 订阅者逐条确认释放容量后，重试缺口即可完成发布（发布 3）。
+while gateway.peek(sub) is not None:
+    publication_id, flow, seq_no, body = gateway.peek(sub)
+    gateway.ack(sub, publication_id)
+deliver()                              # 只补发 [32,64)
+
+# 完成报告送达，发送端才释放队首、放行同流下一条。
+sender.feedback(1, seq3, gateway.report(1, seq3))
+```
+
+完整可运行示例见 `demo_gateway.py`。
+
 ## 本地运行
 
 Python 3.9+，仅标准库；输入为自制数据报，网络只用回环。
@@ -209,8 +286,9 @@ python3 -m unittest discover -s tests -v
 python3 demo.py
 python3 demo_timed.py
 python3 demo_fragment.py
+python3 demo_gateway.py
 ```
 
-可核对：一个流发三条 2 字节报文、另一个发一条 6 字节报文，实收均为 6 字节；队列满时第四条小报文没有进入出口。`demo_timed.py` 用注入 tick 演示 `TimedEgress` 的整组承诺判定、出口暂不可写重试与叫晚撤下。`tests/test_durable_egress.py` 覆盖 `DurableEgress` 的重开续发、回调拒收重试、子进程崩溃后的待核对恢复、两种核对分支，以及无人值守场景的磁盘占用与写入量预算。`tests/test_fragment.py` 覆盖分片收发的乱序/重复/冲突整片拒绝、接收预算、按报告窄路径补发与短写重试、逐包 DRR 字节计费，并在独立子进程中用 `tracemalloc` 核对 256 流声明大消息时的净峰值内存低于 8 MiB。
+可核对：一个流发三条 2 字节报文、另一个发一条 6 字节报文，实收均为 6 字节；队列满时第四条小报文没有进入出口。`demo_timed.py` 用注入 tick 演示 `TimedEgress` 的整组承诺判定、出口暂不可写重试与叫晚撤下。`demo_gateway.py` 演示发布背压、订阅回放与逐订阅确认。`tests/test_durable_egress.py` 覆盖 `DurableEgress` 的重开续发、回调拒收重试、子进程崩溃后的待核对恢复、两种核对分支，以及无人值守场景的磁盘占用与写入量预算。`tests/test_fragment.py` 覆盖分片收发的乱序/重复/冲突整片拒绝、接收预算、按报告窄路径补发与短写重试、逐包 DRR 字节计费，并在独立子进程中用 `tracemalloc` 核对 256 流声明大消息时的净峰值内存低于 8 MiB。`tests/test_telemetry_gateway.py` 覆盖网关的发布/背压整片回滚、回放后缀收缩、跨订阅独立确认，并在独立子进程中核对 64 订阅 × 32 条 64 KiB 消息的净峰值内存低于 10 MiB。
 
 算法参考：M. Shreedhar、G. Varghese，[Efficient Fair Queuing Using Deficit Round-Robin](https://doi.org/10.1109/90.502236)。本库自行实现并允许量子小于最大报文，不承诺每次选包的常数时间。

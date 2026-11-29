@@ -37,6 +37,10 @@ class QueueFull(Exception):
     pass
 
 
+class PublishFull(QueueFull):
+    """网关交付侧放不下本次发布；该分片整片未接收，可原样重试。"""
+
+
 class DeliveryUncertain(Exception):
     """一次发送尝试的结果不明：报文可能已被本地出口接收。
 
@@ -1779,3 +1783,335 @@ class FragmentEgress:
         datagram = _FRAG_HEADER.pack(
             head.flow, head.seq, head.total, offset) + head.payload[offset:offset + length]
         return datagram, offset, length
+
+
+# -----------------------------------------------------------------------
+# 遥测接收网关：分片重组、发布、回放窗口与逐订阅确认
+# -----------------------------------------------------------------------
+_TGW_MAX_SUBSCRIPTIONS = 64
+_TGW_MAX_HANDLE = (1 << 63) - 1
+
+
+class _Publication:
+    """一条已在网关发布的完整消息在交付侧的保留记录。"""
+
+    __slots__ = ("pid", "flow", "seq", "message", "size", "subs", "in_window")
+
+    def __init__(self, pid, flow, seq, message, subs, in_window):
+        self.pid = pid
+        self.flow = flow
+        self.seq = seq
+        self.message = message
+        self.size = len(message)
+        self.subs = subs              # 尚持有该发布的订阅数
+        self.in_window = in_window
+
+
+class _Subscription:
+    """一个订阅：固定流集合、按 publication_id 升序的待确认队列。"""
+
+    __slots__ = ("handle", "flows", "pending")
+
+    def __init__(self, handle, flows):
+        self.handle = handle
+        self.flows = flows
+        self.pending = deque()        # publication_id，升序
+
+
+class TelemetryGateway:
+    """接收分片遥测、发布完整消息，并把正文交给本地订阅者与回放窗口。
+
+    接收侧沿用 :class:`FragmentReceiver` 的流号、线格式、每流序号与分片
+    语义；分片预算 ``receive_budget`` 的范围与计数口径不变。只有一条消息
+    补齐（末片到达）时才会检查交付侧容量：``delivery_budget`` 限制实际
+    保留的正文总字节，``delivery_slots`` 限制实际保留的发布条数，
+    ``replay_limit`` 限制回放窗口内的发布条数。三者都只统计同一组实际
+    保留的记录——同一发布的正文被多个订阅者持有或同时留在窗口里只计
+    一条、一份长度。
+
+    :meth:`receive` 补齐消息时返回 ``(publication_id, flow, seq)``；发布
+    编号在实例内从 1 递增。交付侧放不下时抛 :class:`PublishFull` 且该
+    分片整片未接收，可把同一末片原样重试。:meth:`report` 与
+    :class:`FragmentReceiver` 的 ``(complete, ranges)`` 契约一致，报告
+    可直接交给 :meth:`FragmentEgress.feedback`。
+    """
+
+    def __init__(self, flows, *, receive_budget=1048576,
+                 delivery_budget=4194304, delivery_slots=4096,
+                 replay_limit=128):
+        try:
+            flow_set = set(flows)
+        except TypeError:
+            raise ValueError("flows must be an iterable of flow numbers") from None
+        if not 1 <= len(flow_set) <= FRAG_MAX_FLOWS:
+            raise ValueError("TelemetryGateway supports 1 to 256 flows")
+        for flow in flow_set:
+            if not _strict_int(flow) or not 1 <= flow <= 65535:
+                raise ValueError("flow numbers must be ints in 1..65535")
+        if not _strict_int(receive_budget) or not 1 <= receive_budget <= 1048576:
+            raise ValueError("receive_budget must be an int in 1..1048576")
+        if not _strict_int(delivery_budget) or not 1 <= delivery_budget <= 4194304:
+            raise ValueError("delivery_budget must be an int in 1..4194304")
+        if not _strict_int(delivery_slots) or not 1 <= delivery_slots <= 4096:
+            raise ValueError("delivery_slots must be an int in 1..4096")
+        if not _strict_int(replay_limit) or not 0 <= replay_limit <= 128:
+            raise ValueError("replay_limit must be an int in 0..128")
+
+        self._receiver = FragmentReceiver(flow_set, receive_budget=receive_budget)
+        self._flows = flow_set
+        self._delivery_budget = delivery_budget
+        self._delivery_slots = delivery_slots
+        self._replay_limit = replay_limit
+
+        self._next_pid = 1
+        self._next_handle = 1
+        self._records = {}            # publication_id -> _Publication
+        self._window = deque()        # 回放窗口内的 publication_id，升序
+        self._subs = {}               # handle -> _Subscription
+        self._retained_bytes = 0
+        self._retained_slots = 0
+
+    # ------------------------------------------------------------------
+    # 接收、发布与报告
+    # ------------------------------------------------------------------
+    def receive(self, datagram):
+        """接收一个 UDP 负载；补齐消息时返回 ``(publication_id, flow, seq)``。"""
+        snapshot = None
+        if self._would_complete(datagram):
+            flow = _FRAG_HEADER.unpack_from(datagram)[0]
+            snapshot = self._snapshot_receiver(flow)
+        result = self._receiver.receive(datagram)
+        if result is None:
+            return None
+        flow, seq, message = result
+        try:
+            return self._publish(flow, seq, message)
+        except PublishFull:
+            self._restore_receiver(flow, snapshot)
+            raise
+
+    def report(self, flow, seq):
+        """沿用分片接收端的 ``(complete, ranges)`` 报告契约。"""
+        return self._receiver.report(flow, seq)
+
+    def buffered_bytes(self):
+        """交付侧实际保留的正文总字节（同一发布只计一份）。"""
+        return self._retained_bytes
+
+    def _would_complete(self, datagram):
+        """判断一个分片是否可能补齐当前消息；只用于决定是否预存快照。
+
+        结果不参与合法性判断：非法、冲突或超预算的分片仍由接收端抛出
+        原有错误。预测为真时接收端只可能交付消息或抛错，绝不会静默接收。
+        """
+        if not isinstance(datagram, (bytes, bytearray, memoryview)):
+            return False
+        length = len(datagram)
+        if length <= FRAG_HEADER_SIZE or length > FRAG_MAX_DATAGRAM:
+            return False
+        try:
+            flow, seq, total, offset = _FRAG_HEADER.unpack_from(datagram)
+        except struct.error:
+            return False
+        if flow not in self._flows:
+            return False
+        end = offset + (length - FRAG_HEADER_SIZE)
+        if not (1 <= seq <= FRAG_MAX_SEQ and 1 <= total <= FRAG_MAX_MESSAGE):
+            return False
+        if offset % FRAG_ALIGN or not 0 <= offset < total:
+            return False
+        if end > total or (end != total and end % FRAG_ALIGN):
+            return False
+        if seq != self._receiver._expected[flow]:
+            return False
+        partial = self._receiver._pending.get(flow)
+        if partial is not None and partial.total != total:
+            return False
+        pieces = [] if partial is None else [
+            (start, stop) for start, stop, _ in partial.pieces]
+        merged = _merge_ranges(pieces + [(offset, end)])
+        return merged == [(0, total)]
+
+    def _snapshot_receiver(self, flow):
+        partial = self._receiver._pending.get(flow)
+        if partial is None:
+            pending = None
+        else:
+            pending = (partial, list(partial.pieces), list(partial.starts),
+                       partial.retained)
+        return (self._receiver._expected[flow], pending,
+                self._receiver._retained_bytes)
+
+    def _restore_receiver(self, flow, snapshot):
+        """回滚一次尚未兑现的补齐：末片等同从未被接收。"""
+        expected, pending, retained = snapshot
+        self._receiver._expected[flow] = expected
+        self._receiver._retained_bytes = retained
+        if pending is None:
+            self._receiver._pending.pop(flow, None)
+        else:
+            partial, pieces, starts, retained_piece = pending
+            partial.pieces = pieces
+            partial.starts = starts
+            partial.retained = retained_piece
+            self._receiver._pending[flow] = partial
+
+    def _publish(self, flow, seq, message):
+        targets = [sub for sub in self._subs.values() if flow in sub.flows]
+        if self._replay_limit == 0 and not targets:
+            # 没有交付义务、也不需要回放：直接完成，不保留正文。
+            return (self._take_pid(), flow, seq)
+
+        size = len(message)
+        obligation = {pid: pub for pid, pub in self._records.items()
+                      if pub.subs > 0}
+        base_slots = len(obligation)
+        base_bytes = sum(pub.size for pub in obligation.values())
+
+        # 必须保留“既有交付义务 + 本次发布”；放不下则整次发布失败。
+        if (base_slots + 1 > self._delivery_slots
+                or base_bytes + size > self._delivery_budget):
+            raise PublishFull(flow)
+
+        # 回放窗口：在“上一次窗口 + 本次发布”中，从新到旧贪心取最长的
+        # 连续后缀，条数不超过 replay_limit，且与新发布合并后仍能放下。
+        chosen = []                   # 已选中的旧窗口发布，新到旧
+        extra_slots = 0
+        extra_bytes = 0
+        for pid in reversed(self._window):
+            if len(chosen) + 1 >= self._replay_limit:
+                break
+            pub = self._records.get(pid)
+            if pid in obligation:
+                chosen.append(pid)    # 已因交付义务计费，加入窗口不增加成本
+                continue
+            if (base_slots + 1 + extra_slots + 1 > self._delivery_slots
+                    or base_bytes + size + extra_bytes + pub.size
+                    > self._delivery_budget):
+                break                 # 后缀一旦断开，更老的记录不能越过
+            chosen.append(pid)
+            extra_slots += 1
+            extra_bytes += pub.size
+
+        pid = self._take_pid()
+        in_window = self._replay_limit > 0
+        record = _Publication(pid, flow, seq, message, len(targets), in_window)
+        self._records[pid] = record
+        self._retained_bytes += record.size
+        self._retained_slots += 1
+
+        window = list(reversed(chosen))
+        if in_window:
+            window.append(pid)
+        keep = set(window)
+        for old_pid in self._window:
+            if old_pid in keep:
+                continue
+            old = self._records.get(old_pid)
+            if old is None:
+                continue
+            old.in_window = False
+            if old.subs == 0:
+                self._drop_record(old)
+        self._window = deque(window)
+
+        for sub in targets:
+            sub.pending.append(pid)
+        return (pid, flow, seq)
+
+    def _take_pid(self):
+        pid = self._next_pid
+        self._next_pid += 1
+        return pid
+
+    def _drop_record(self, record):
+        del self._records[record.pid]
+        self._retained_bytes -= record.size
+        self._retained_slots -= 1
+
+    # ------------------------------------------------------------------
+    # 订阅、读取与确认
+    # ------------------------------------------------------------------
+    def subscribe(self, flows, *, replay=0):
+        """建立订阅并返回实例内不复用的句柄。
+
+        ``flows`` 必须是已配置的 1–256 个流号的非空集合；``replay`` 为
+        0–128，先从当前回放窗口取至多 ``replay`` 条匹配的历史，再接收
+        订阅创建之后成功发布的所有匹配消息。
+        """
+        try:
+            flow_set = frozenset(flows)
+        except TypeError:
+            raise ValueError("flows must be an iterable of flow numbers") from None
+        if not 1 <= len(flow_set) <= FRAG_MAX_FLOWS:
+            raise ValueError("a subscription needs 1 to 256 flows")
+        for flow in flow_set:
+            if not _strict_int(flow) or not 1 <= flow <= 65535:
+                raise ValueError("flow numbers must be ints in 1..65535")
+        if not _strict_int(replay) or not 0 <= replay <= 128:
+            raise ValueError("replay must be an int in 0..128")
+        for flow in flow_set:
+            if flow not in self._flows:
+                raise KeyError(flow)
+        if len(self._subs) >= _TGW_MAX_SUBSCRIPTIONS:
+            raise QueueFull("subscriptions")
+        if self._next_handle > _TGW_MAX_HANDLE:
+            raise OverflowError("subscription handle space exhausted")
+
+        handle = self._next_handle
+        self._next_handle += 1
+        sub = _Subscription(handle, flow_set)
+        self._subs[handle] = sub
+
+        history = [] if replay == 0 else [
+            pid for pid in self._window
+            if self._records[pid].flow in flow_set][-replay:]
+        for pid in history:
+            record = self._records[pid]
+            record.subs += 1
+            sub.pending.append(pid)
+        return handle
+
+    def peek(self, handle):
+        """返回订阅第一条待确认的 ``(pid, flow, seq, message)``，不推进。"""
+        sub = self._sub_for(handle)
+        if not sub.pending:
+            return None
+        record = self._records[sub.pending[0]]
+        return (record.pid, record.flow, record.seq, record.message)
+
+    def ack(self, handle, publication_id):
+        """确认订阅当前的第一条发布；只允许确认队首。"""
+        sub = self._sub_for(handle)
+        if not _strict_int(publication_id):
+            raise ValueError("publication_id must be a plain integer")
+        if not sub.pending:
+            raise ValueError("acknowledgement on an empty subscription")
+        head = sub.pending[0]
+        if publication_id != head:
+            raise ValueError("acknowledgement must target the first pending publication")
+        sub.pending.popleft()
+        record = self._records[head]
+        record.subs -= 1
+        if record.subs == 0 and not record.in_window:
+            self._drop_record(record)
+        return None
+
+    def unsubscribe(self, handle):
+        """注销订阅，释放它全部尚未确认的交付义务。"""
+        sub = self._sub_for(handle)
+        del self._subs[handle]
+        while sub.pending:
+            record = self._records[sub.pending.popleft()]
+            record.subs -= 1
+            if record.subs == 0 and not record.in_window:
+                self._drop_record(record)
+        return None
+
+    def _sub_for(self, handle):
+        if not _strict_int(handle):
+            raise ValueError("subscription handle must be a plain integer")
+        sub = self._subs.get(handle)
+        if sub is None:
+            raise KeyError(handle)
+        return sub
